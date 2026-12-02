@@ -9,6 +9,10 @@ if [ ! -f "$HERE/../install.sh" ]; then
   exit 1
 fi
 SCRIPT="$HERE/../install.sh"
+if [ ! -x "$SCRIPT" ]; then
+  echo "FAIL: install.sh 没有可执行权限（README 里的 ./install.sh 会 Permission denied）"
+  exit 1
+fi
 
 TMP=$(mktemp -d)
 trap 'chmod -R u+rwx "$TMP" 2>/dev/null; rm -rf "$TMP"' EXIT
