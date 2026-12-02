@@ -1,0 +1,9 @@
+[submodule "frontend-slides"]
+	path = frontend-slides
+	url = https://github.com/zarazhangrui/frontend-slides.git
+[submodule "humanizer-zh"]
+	path = humanizer-zh
+	url = https://github.com/op7418/Humanizer-zh.git
+[submodule "cyber-ppt"]
+	path = cyber-ppt
+	url = https://github.com/crazyykhllc-bit/CyberPPT.git
