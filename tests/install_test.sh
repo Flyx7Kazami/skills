@@ -84,10 +84,208 @@ t01_discovers_only_skill_dirs() {
   [ -z "$(ls -A "$HOME/.claude/skills")" ] || fail "t01 --list 不该改动目标目录"
 }
 
+t02_installs_symlinks() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  run "$REPO" claude
+  [ "$RC" = 0 ] || fail "t02 退出码应为 0，实际 $RC"
+  assert_link "$S/alpha" "$REPO/alpha" "t02 alpha 是指向 repo 的软链接"
+  assert_link "$S/beta" "$REPO/beta" "t02 beta 是指向 repo 的软链接"
+  [ ! -e "$S/notes" ] && [ ! -e "$S/NOTES.md" ] || fail "t02 非 skill 的东西不该被装"
+}
+
+t03_idempotent() {
+  new_home
+  mk_agent .claude/skills >/dev/null
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  run "$REPO" claude
+  [ "$RC" = 0 ] || fail "t03 第一次退出码应为 0，实际 $RC"
+  run "$REPO" claude
+  [ "$RC" = 0 ] || fail "t03 第二次退出码应为 0，实际 $RC"
+  [ ! -e "$HOME/.skills-backup" ] || fail "t03 重复运行不该产生备份"
+  echo "$OUT" | grep -q "跳过" || fail "t03 第二次运行应提示跳过"
+}
+
+t04_backs_up_existing_dir() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  mkdir -p "$S/alpha"; echo old > "$S/alpha/old.txt"
+  run "$REPO" claude
+  [ "$RC" = 0 ] || fail "t04 退出码应为 0，实际 $RC"
+  assert_link "$S/alpha" "$REPO/alpha" "t04 alpha 被替换成软链接"
+  assert_backup_has "claude/alpha" "old.txt" "t04 原目录被备份"
+}
+
+t05_backs_up_existing_file() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  echo x > "$S/beta"
+  run "$REPO" claude
+  [ "$RC" = 0 ] || fail "t05 退出码应为 0，实际 $RC"
+  assert_link "$S/beta" "$REPO/beta" "t05 普通文件被替换成软链接"
+  f=$(ls -d "$HOME"/.skills-backup/*/claude/beta 2>/dev/null | head -n 1)
+  [ -n "$f" ] && [ -f "$f" ] && [ "$(cat "$f")" = "x" ] || fail "t05 备份里应有内容为 x 的普通文件"
+}
+
+t06_replaces_foreign_link() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  mkdir -p "$TMP/elsewhere"
+  ln -s "$TMP/elsewhere" "$S/alpha"
+  run "$REPO" claude
+  [ "$RC" = 0 ] || fail "t06 退出码应为 0，实际 $RC"
+  assert_link "$S/alpha" "$REPO/alpha" "t06 指错位置的软链接被替换"
+  echo "$OUT" | grep -q "elsewhere" || fail "t06 应说明原来的指向"
+}
+
+t07_replaces_dangling_link() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  ln -s "$TMP/missing-target" "$S/alpha"
+  run "$REPO" claude
+  [ "$RC" = 0 ] || fail "t07 退出码应为 0，实际 $RC"
+  assert_link "$S/alpha" "$REPO/alpha" "t07 悬空软链接被替换"
+}
+
+t08_dry_run_changes_nothing() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  mkdir -p "$S/alpha"; echo old > "$S/alpha/old.txt"
+  run "$REPO" --dry-run claude
+  [ "$RC" = 0 ] || fail "t08 退出码应为 0，实际 $RC"
+  [ ! -L "$S/alpha" ] && [ -f "$S/alpha/old.txt" ] || fail "t08 dry-run 不该动已有的真目录"
+  [ ! -e "$S/beta" ] && [ ! -L "$S/beta" ] || fail "t08 dry-run 不该建软链接"
+  [ ! -e "$HOME/.skills-backup" ] || fail "t08 dry-run 不该产生备份"
+  echo "$OUT" | grep -q "备份" || fail "t08 dry-run 应说明会备份"
+}
+
+t09_path_creates_dir() {
+  new_home
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  run "$REPO" --path "$HOME/.newagent/skills"
+  [ "$RC" = 0 ] || fail "t09 退出码应为 0，实际 $RC"
+  assert_link "$HOME/.newagent/skills/alpha" "$REPO/alpha" "t09 --path 不存在的目录会被创建并装上"
+}
+
+t10_unknown_agent() {
+  new_home
+  mk_agent .claude/skills >/dev/null
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  run "$REPO" nope
+  [ "$RC" = 1 ] || fail "t10 退出码应为 1，实际 $RC"
+  echo "$OUT" | grep -q "nope" || fail "t10 应说明不认识 nope"
+  [ -z "$(ls -A "$HOME/.claude/skills")" ] && [ ! -e "$HOME/.skills-backup" ] || fail "t10 不该有改动"
+}
+
+t11_unknown_skill_filter() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  run "$REPO" --skill gamma claude
+  [ "$RC" = 1 ] || fail "t11 退出码应为 1，实际 $RC"
+  echo "$OUT" | grep -q "gamma" || fail "t11 应说明没有 gamma"
+  [ -z "$(ls -A "$S")" ] || fail "t11 不该装任何东西"
+}
+
+t12_skill_filter() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  run "$REPO" --skill alpha claude
+  [ "$RC" = 0 ] || fail "t12 退出码应为 0，实际 $RC"
+  assert_link "$S/alpha" "$REPO/alpha" "t12 只装点名的 skill"
+  [ ! -e "$S/beta" ] && [ ! -L "$S/beta" ] || fail "t12 没点名的 beta 不该装"
+}
+
+t13_repo_path_with_spaces() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/My Repo"; mk_repo "$REPO"
+  run "$REPO" claude
+  [ "$RC" = 0 ] || fail "t13 退出码应为 0，实际 $RC"
+  assert_link "$S/alpha" "$REPO/alpha" "t13 repo 路径带空格也能装"
+  [ "$(readlink "$S/alpha")" = "$REPO/alpha" ] || fail "t13 软链接目标应逐字等于 repo 里的目录"
+}
+
+t14_unwritable_target() {
+  if [ "$(id -u)" = 0 ]; then skip "t14（root 下目录权限不生效）"; return; fi
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  chmod 500 "$S"
+  run "$REPO" claude
+  chmod 700 "$S"
+  [ "$RC" = 2 ] || fail "t14 退出码应为 2，实际 $RC"
+  [ -z "$(ls -A "$S")" ] || fail "t14 不该留下半成品"
+  echo "$OUT" | grep -q "失败" || fail "t14 应说明失败原因"
+}
+
+t15_all_detected_only() {
+  new_home
+  A=$(mk_agent .claude/skills)
+  C=$(mk_agent .codex/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  run "$REPO" --all
+  [ "$RC" = 0 ] || fail "t15 退出码应为 0，实际 $RC"
+  assert_link "$A/alpha" "$REPO/alpha" "t15 --all 装到检测到的 claude"
+  assert_link "$C/alpha" "$REPO/alpha" "t15 --all 装到检测到的 codex"
+  [ ! -e "$HOME/.cursor" ] || fail "t15 --all 不该给没装的 agent 建目录"
+}
+
+t18_list_states() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  run "$REPO" claude
+  rm "$S/alpha" "$S/beta"
+  mkdir -p "$S/alpha" "$TMP/elsewhere"
+  ln -s "$TMP/elsewhere" "$S/beta"
+  mkdir -p "$REPO/gamma"; echo "# gamma" > "$REPO/gamma/SKILL.md"
+  run "$REPO" --list claude
+  [ "$RC" = 0 ] || fail "t18 退出码应为 0，实际 $RC"
+  echo "$OUT" | grep -Eq '^[[:space:]]+alpha[[:space:]]+real' || fail "t18 alpha 应显示 real"
+  echo "$OUT" | grep -Eq '^[[:space:]]+beta[[:space:]]+foreign-link' || fail "t18 beta 应显示 foreign-link"
+  echo "$OUT" | grep -Eq '^[[:space:]]+gamma[[:space:]]+none' || fail "t18 gamma 应显示 none"
+  echo "$OUT" | grep -q -- "$S" || fail "t18 应打印 skills 目录"
+  [ -L "$S/beta" ] || fail "t18 --list 不该改动目标"
+}
+
+t19_non_tty_no_targets() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  run "$REPO" </dev/null
+  [ "$RC" = 1 ] || fail "t19 退出码应为 1，实际 $RC"
+  echo "$OUT" | grep -q -- "--all" && echo "$OUT" | grep -q -- "--path" || fail "t19 应提示用 agent 名、--all 或 --path"
+  [ -z "$(ls -A "$S")" ] || fail "t19 不该有改动"
+}
+
 # ---------------------------------------------------------------- runner
 
 TESTS="
 t01_discovers_only_skill_dirs
+t02_installs_symlinks
+t03_idempotent
+t04_backs_up_existing_dir
+t05_backs_up_existing_file
+t06_replaces_foreign_link
+t07_replaces_dangling_link
+t08_dry_run_changes_nothing
+t09_path_creates_dir
+t10_unknown_agent
+t11_unknown_skill_filter
+t12_skill_filter
+t13_repo_path_with_spaces
+t14_unwritable_target
+t15_all_detected_only
+t18_list_states
+t19_non_tty_no_targets
 "
 
 selected() {  # selected <测试名> <前缀…>
