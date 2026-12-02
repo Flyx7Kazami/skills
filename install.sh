@@ -9,6 +9,7 @@ DRY_RUN=0
 DO_ALL=0
 ACTION=install   # install | list | remove
 MODE=link        # link | copy
+PINNED=0         # 1 = 用 repo 里记录的 submodule 版本，不联网更新
 TARGETS=""
 PATHS=()
 SKILL_FILTER=()
@@ -31,11 +32,13 @@ usage() {
   ./install.sh --list          只看检测到的 agent 和每个 skill 的状态
   ./install.sh --dry-run       只打印会做什么，不动文件
   ./install.sh --copy          用拷贝代替软链接（给不认软链接的 agent 用）
+  ./install.sh --pinned        用 repo 里记录的 submodule 版本，不联网更新
   ./install.sh --remove        只删掉指向本 repo 的软链接，别的东西不动
   ./install.sh --help          这段说明
 
 目标里已有同名目录或文件时，会先挪到 ~/.skills-backup/<时间>/<agent>/ 再替换，不删东西。
 重复运行是安全的：已经是指向本 repo 的软链接会跳过。--copy 每次都会把旧的拷贝备份后重新拷一份。
+默认每次安装前会把 submodule 更新到上游最新版本（需要联网）；联网失败时退回 repo 里记录的版本。
 
 认识的 agent（按 skills 目录是否存在来检测）：
   agents        ~/.agents/skills
@@ -59,6 +62,7 @@ EOF
 die() { printf '%s\n' "$*" >&2; exit 1; }
 fail2() { printf '%s\n' "$*" >&2; exit 2; }
 plan() { printf '[dry-run] %s\n' "$*"; }
+warn() { printf '%s\n' "$*" >&2; }
 
 agent_dir() {  # agent_dir <名字>：打印该 agent 的 skills 目录；不认识则返回 1
   case "$1" in
@@ -90,6 +94,34 @@ detect_agents() {  # 打印 skills 目录存在的 agent 名字
       printf '%s\n' "$name"
     fi
   done
+}
+
+prepare_submodules() {  # 决定 submodule 用上游最新还是 repo 里记录的版本
+  [ -f "$REPO_DIR/.gitmodules" ] || return 0
+  local paths p missing
+  paths=$(sed -n 's/^[[:space:]]*path[[:space:]]*=[[:space:]]*//p' "$REPO_DIR/.gitmodules" | tr -d '\r')
+  if [ "$ACTION" = install ] && [ "$PINNED" = 0 ] && [ "$DRY_RUN" = 0 ]; then
+    if git -C "$REPO_DIR" submodule update --init --remote; then
+      if git -C "$REPO_DIR" submodule status | grep -q '^+'; then
+        warn "上游有新版本，这次装的是最新。repo 里记录的还是旧版本，要记下来就运行：git add -A && git commit -m \"Update submodules to latest\""
+      fi
+    else
+      warn "联网更新 submodule 失败，改用 repo 里记录的版本。"
+      git -C "$REPO_DIR" submodule update --init || warn "submodule 没能初始化，需要能访问它们的远端。"
+    fi
+  else
+    git -C "$REPO_DIR" submodule update --init || warn "submodule 没能初始化，需要能访问它们的远端。"
+  fi
+  missing=""
+  for p in $paths; do
+    [ -f "$REPO_DIR/$p/SKILL.md" ] || missing="$missing $p"
+  done
+  [ -z "$missing" ] || missing="这些 submodule 目录里没有 SKILL.md，skill 缺失：$missing"
+  if [ -n "$missing" ] && [ "$ACTION" = install ]; then
+    fail2 "$missing 。手动运行 git submodule update --init 看具体报错。"
+  elif [ -n "$missing" ]; then
+    warn "$missing"
+  fi
 }
 
 repo_skills() {  # 打印 repo 里的 skill 名字：顶层目录且含 SKILL.md，字母序
@@ -295,6 +327,7 @@ main() {
       --list) ACTION=list ;;
       --remove) ACTION=remove ;;
       --copy) MODE=copy ;;
+      --pinned) PINNED=1 ;;
       --dry-run) DRY_RUN=1 ;;
       --all) DO_ALL=1 ;;
       --path | --skill)
@@ -332,6 +365,7 @@ main() {
     fi
   fi
   resolve_targets
+  prepare_submodules
   SELECTED=$(selected_skills) || exit $?  # die 发生在子 shell 里，退出码要带出来
   printf 'repo 里的 skill：%s\n' "$(printf '%s ' $SELECTED)"
 

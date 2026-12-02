@@ -48,7 +48,9 @@ mk_agent() {  # mk_agent <相对路径>，如 .claude/skills；打印该目录
 run() {  # run <repo> <install.sh 的参数…> → 结果放在 OUT 和 RC
   local repo=$1
   shift
-  OUT=$(HOME="$HOME" bash "$repo/install.sh" "$@" 2>&1)
+  # protocol.file.allow=always：测试里的 submodule 用本地路径当远端，git 只认命令行或环境里给的这项
+  OUT=$(HOME="$HOME" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=protocol.file.allow GIT_CONFIG_VALUE_0=always \
+    bash "$repo/install.sh" "$@" 2>&1)
   RC=$?
 }
 
@@ -68,6 +70,35 @@ assert_backup_has() {  # assert_backup_has <label/名字> <文件名> <标签>
   else
     fail "$3：备份里找不到 $1/$2"
   fi
+}
+
+GIT_T() { git -c user.name=t -c user.email=t@example.com "$@"; }  # 测试里的 git：带上提交身份
+
+mk_upstream() {  # mk_upstream <目录>：一个 skill 仓库，两个提交，alpha.txt 依次是 v1、v2；打印 v1 的提交号
+  local v1
+  mkdir -p "$1"
+  GIT_T init -q -b main "$1"
+  echo "# alpha" > "$1/SKILL.md"
+  echo v1 > "$1/alpha.txt"
+  GIT_T -C "$1" add SKILL.md alpha.txt
+  GIT_T -C "$1" commit -q -m v1
+  v1=$(GIT_T -C "$1" rev-parse HEAD)
+  echo v2 > "$1/alpha.txt"
+  GIT_T -C "$1" add alpha.txt
+  GIT_T -C "$1" commit -q -m v2
+  printf '%s\n' "$v1"
+}
+
+mk_submodule_repo() {  # mk_submodule_repo <目录> <上游路径> <停在的提交号>：假 repo，唯一的 skill alpha 是指向上游的 submodule
+  mkdir -p "$1"
+  GIT_T init -q -b main "$1"
+  cp "$SCRIPT" "$1/install.sh"
+  GIT_T -C "$1" add install.sh
+  GIT_T -C "$1" commit -q -m init
+  GIT_T -C "$1" -c protocol.file.allow=always submodule add -q "$2" alpha >/dev/null 2>&1
+  GIT_T -C "$1/alpha" checkout -q "$3"
+  GIT_T -C "$1" add alpha
+  GIT_T -C "$1" commit -q -m "pin alpha"
 }
 
 # ---------------------------------------------------------------- tests
@@ -269,6 +300,44 @@ t19_non_tty_no_targets() {
   [ -z "$(ls -A "$S")" ] || fail "t19 不该有改动"
 }
 
+t20_submodule_default_latest() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  UP="$TMP/up-t20"; V1=$(mk_upstream "$UP")
+  REPO="$TMP/super-t20"; mk_submodule_repo "$REPO" "$UP" "$V1"
+  run "$REPO" claude
+  [ "$RC" = 0 ] || fail "t20 退出码应为 0，实际 $RC"
+  [ "$(cat "$S/alpha/alpha.txt" 2>/dev/null)" = "v2" ] || fail "t20 默认应装上游最新版本（v2）"
+  echo "$OUT" | grep -q "最新" || fail "t20 应提示上游有新版本"
+}
+
+t21_submodule_pinned() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  UP="$TMP/up-t21"; V1=$(mk_upstream "$UP")
+  REPO="$TMP/super-t21"; mk_submodule_repo "$REPO" "$UP" "$V1"
+  run "$REPO" claude
+  run "$REPO" --pinned claude
+  [ "$RC" = 0 ] || fail "t21 退出码应为 0，实际 $RC"
+  [ "$(cat "$S/alpha/alpha.txt" 2>/dev/null)" = "v1" ] || fail "t21 --pinned 应用 repo 记录的版本（v1）"
+  echo "$OUT" | grep -q "最新" && fail "t21 --pinned 不该提示最新"
+  [ -L "$S/alpha" ] || fail "t21 --pinned 之后软链接应仍在"
+}
+
+t22_submodule_unavailable() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  UP="$TMP/up-t22"; V1=$(mk_upstream "$UP")
+  REPO="$TMP/super-t22"; mk_submodule_repo "$REPO" "$UP" "$V1"
+  rm -rf "$REPO/alpha" "$REPO/.git/modules/alpha"
+  GIT_T -C "$REPO" config -f .gitmodules submodule.alpha.url "$TMP/no-such-repo"
+  GIT_T -C "$REPO" config submodule.alpha.url "$TMP/no-such-repo"
+  run "$REPO" claude
+  [ "$RC" = 2 ] || fail "t22 退出码应为 2，实际 $RC"
+  echo "$OUT" | grep -q "alpha" && echo "$OUT" | grep -q "缺失" || fail "t22 应列出缺失的 skill（alpha）"
+  [ -z "$(ls -A "$S")" ] || fail "t22 缺 skill 时不该装任何东西"
+}
+
 t16_remove() {
   new_home
   S=$(mk_agent .claude/skills)
@@ -322,6 +391,9 @@ t16_remove
 t17_copy_mode
 t18_list_states
 t19_non_tty_no_targets
+t20_submodule_default_latest
+t21_submodule_pinned
+t22_submodule_unavailable
 "
 
 selected() {  # selected <测试名> <前缀…>
