@@ -42,17 +42,17 @@ cd ~/skills && ./install.sh
 | `./install.sh --all` | 装到所有检测到的 agent |
 | `./install.sh --skill <名字>` | 只处理这些 skill，可以重复 |
 | `./install.sh --list` | 只看检测到的 agent 和每个 skill 的状态 |
-| `./install.sh --dry-run` | 只打印会做什么，不动文件，也不联网 |
-| `./install.sh --pinned` | 用 repo 里记录的 submodule 版本，不联网更新 |
+| `./install.sh --dry-run` | 只打印会做什么，不动文件，也不联网；还没下载的 submodule 会标成“会拉取” |
+| `./install.sh --pinned` | 用 repo 里记录的 submodule 版本，不拉上游最新 |
 | `./install.sh --copy` | 用拷贝代替软链接 |
-| `./install.sh --remove` | 只删掉指向本 repo 的软链接 |
+| `./install.sh --remove` | 只删掉本脚本建的软链接，别的东西不动 |
 | `./install.sh --help` | 用法说明 |
 
 认识的 agent：`agents`（`~/.agents/skills`）、`claude`、`codex`、`cursor`、`gemini`、`copilot`、`opencode`、`trae`、`trae-cn`、`kiro`、`hermes`、`aiden`、`coco`、`dsh`、`doubao-work`。按 skills 目录是否存在来检测。
 
 ## 版本策略
 
-默认每次安装前，`install.sh` 都会把 submodule 更新到上游最新版本，需要能访问 github.com。联网失败时退回 repo 里记录的版本，并提示。
+默认每次安装前，`install.sh` 都会把 submodule 更新到上游最新版本，需要能访问 github.com。联网失败时退回 repo 里记录的版本，并提示。某个 submodule 拉不下来时，其余 skill 照常安装，最后以退出码 2 结束并说明缺的是哪个。
 
 想用 repo 里记录的版本：`./install.sh --pinned`。
 
@@ -89,7 +89,8 @@ git push
 ## 常见问题
 
 - **某个 skill 目录是空的**：clone 时没带 submodule。直接跑 `./install.sh`，它会代劳；或者手动 `git submodule update --init`。
-- **submodule 装不上**：需要能访问 github.com。离线时用 `./install.sh --pinned`。
+- **submodule 装不上**：submodule 都在 github.com 上，第一次下载必须联网。已经下载过的，用 `./install.sh --pinned` 可以跳过联网更新。不要用“Download ZIP”，压缩包里没有 submodule 的内容，要用 `git clone`。
+- **一个 agent 都没检测到**：一键安装最后那步 `install.sh` 会以退出码 1 结束并给出提示。装好 agent 后再跑一次，或者用 `--path` 指定目录。
 - **agent 不在表里**：`./install.sh --path ~/.你的agent/skills`。
 - **某个 agent 不认软链接**：`./install.sh --copy <agent>` 改成拷贝。每次运行都会把旧的拷贝备份后重拷一份。
 - **想固定在某个旧版本**：进到那个 submodule 目录执行 `git checkout <提交号>`，再在 repo 根目录提交。之后安装时记得带 `--pinned`，否则会回到上游最新。

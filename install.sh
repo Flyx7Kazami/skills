@@ -9,12 +9,14 @@ DRY_RUN=0
 DO_ALL=0
 ACTION=install   # install | list | remove
 MODE=link        # link | copy
-PINNED=0         # 1 = 用 repo 里记录的 submodule 版本，不联网更新
+PINNED=0         # 1 = 用 repo 里记录的 submodule 版本，不拉上游最新
 TARGETS=""
 PATHS=()
 SKILL_FILTER=()
 STAMP=$(date +%Y%m%d-%H%M%S)
 SELECTED=""
+SUB_PATHS=""     # .gitmodules 里登记的 submodule 路径，一行一个
+SUB_MISSING=""   # 目录里没有 SKILL.md 的 submodule 路径，空格分隔
 DIRS=()
 LABELS=()
 
@@ -30,15 +32,15 @@ usage() {
   ./install.sh --all           装到所有检测到的 agent
   ./install.sh --skill <名字>   只处理这些 skill（可以重复）
   ./install.sh --list          只看检测到的 agent 和每个 skill 的状态
-  ./install.sh --dry-run       只打印会做什么，不动文件
+  ./install.sh --dry-run       只打印会做什么，不动文件，也不联网
+  ./install.sh --pinned        用 repo 里记录的 submodule 版本，不拉上游最新
   ./install.sh --copy          用拷贝代替软链接（给不认软链接的 agent 用）
-  ./install.sh --pinned        用 repo 里记录的 submodule 版本，不联网更新
-  ./install.sh --remove        只删掉指向本 repo 的软链接，别的东西不动
+  ./install.sh --remove        只删掉本脚本建的软链接，别的东西不动
   ./install.sh --help          这段说明
 
 目标里已有同名目录或文件时，会先挪到 ~/.skills-backup/<时间>/<agent>/ 再替换，不删东西。
 重复运行是安全的：已经是指向本 repo 的软链接会跳过。--copy 每次都会把旧的拷贝备份后重新拷一份。
-默认每次安装前会把 submodule 更新到上游最新版本（需要联网）；联网失败时退回 repo 里记录的版本。
+默认每次安装前会把 submodule 更新到上游最新版本（需要联网）；联网失败时退回 repo 里记录的版本，并提示。
 
 认识的 agent（按 skills 目录是否存在来检测）：
   agents        ~/.agents/skills
@@ -96,11 +98,40 @@ detect_agents() {  # 打印 skills 目录存在的 agent 名字
   done
 }
 
-prepare_submodules() {  # 决定 submodule 用上游最新还是 repo 里记录的版本
+sub_paths() {  # 读 .gitmodules 里登记的 submodule 路径，一行一个，放在 SUB_PATHS
+  SUB_PATHS=$(sed -n 's/^[[:space:]]*path[[:space:]]*=[[:space:]]*//p' "$REPO_DIR/.gitmodules" | tr -d '\r')
+}
+
+sub_missing() {  # 登记了但目录里没有 SKILL.md 的 submodule 路径，空格分隔，放在 SUB_MISSING
+  local p
+  SUB_MISSING=""
+  for p in $SUB_PATHS; do
+    [ -f "$REPO_DIR/$p/SKILL.md" ] || SUB_MISSING="$SUB_MISSING $p"
+  done
+  SUB_MISSING=${SUB_MISSING# }
+}
+
+repair_submodule() {  # repair_submodule <路径>：联网更新失败会留下“只有 .git、没有文件”的半初始化目录，用记录的版本补上
+  local p=$1 f
+  [ -e "$REPO_DIR/$p/.git" ] || return 0
+  for f in "$REPO_DIR/$p"/* "$REPO_DIR/$p"/.[!.]*; do
+    [ -e "$f" ] || continue            # 没匹配到的通配符原样留着，跳过
+    [ "$f" = "$REPO_DIR/$p/.git" ] && continue
+    return 0                            # 除了 .git 还有别的文件，不去动它
+  done
+  git -C "$REPO_DIR" submodule update --init --force -- "$p" >/dev/null 2>&1 || true
+}
+
+prepare_submodules() {  # 决定 submodule 用上游最新还是 repo 里记录的版本；缺失的记在 SUB_MISSING
   [ -f "$REPO_DIR/.gitmodules" ] || return 0
-  local paths p missing
-  paths=$(sed -n 's/^[[:space:]]*path[[:space:]]*=[[:space:]]*//p' "$REPO_DIR/.gitmodules" | tr -d '\r')
-  if [ "$ACTION" = install ] && [ "$PINNED" = 0 ] && [ "$DRY_RUN" = 0 ]; then
+  local p
+  sub_paths
+  sub_missing
+  if [ "$DRY_RUN" = 1 ]; then
+    for p in $SUB_MISSING; do plan "会拉取 submodule：$p（dry-run 不联网，版本以真跑时为准）"; done
+    return 0
+  fi
+  if [ "$ACTION" = install ] && [ "$PINNED" = 0 ]; then
     if git -C "$REPO_DIR" submodule update --init --remote; then
       if git -C "$REPO_DIR" submodule status | grep -q '^+'; then
         warn "上游有新版本，这次装的是最新。repo 里记录的还是旧版本，要记下来就运行：git add -A && git commit -m \"Update submodules to latest\""
@@ -108,20 +139,16 @@ prepare_submodules() {  # 决定 submodule 用上游最新还是 repo 里记录�
     else
       warn "联网更新 submodule 失败，改用 repo 里记录的版本。"
       git -C "$REPO_DIR" submodule update --init || warn "submodule 没能初始化，需要能访问它们的远端。"
+      sub_missing
+      for p in $SUB_MISSING; do
+        repair_submodule "$p"
+      done
     fi
   else
     git -C "$REPO_DIR" submodule update --init || warn "submodule 没能初始化，需要能访问它们的远端。"
   fi
-  missing=""
-  for p in $paths; do
-    [ -f "$REPO_DIR/$p/SKILL.md" ] || missing="$missing $p"
-  done
-  [ -z "$missing" ] || missing="这些 submodule 目录里没有 SKILL.md，skill 缺失：$missing"
-  if [ -n "$missing" ] && [ "$ACTION" = install ]; then
-    fail2 "$missing 。手动运行 git submodule update --init 看具体报错。"
-  elif [ -n "$missing" ]; then
-    warn "$missing"
-  fi
+  sub_missing
+  [ -z "$SUB_MISSING" ] || warn "这些 submodule 目录里没有 SKILL.md，skill 缺失：$SUB_MISSING"
 }
 
 repo_skills() {  # 打印 repo 里的 skill 名字：顶层目录且含 SKILL.md，字母序
@@ -133,20 +160,34 @@ repo_skills() {  # 打印 repo 里的 skill 名字：顶层目录且含 SKILL.md
   done | LC_ALL=C sort
 }
 
-selected_skills() {  # 按 --skill 过滤后的 skill 名字，一行一个
-  local all all_sp name filter
-  all=$(repo_skills)
-  [ -n "$all" ] || die "repo 里没有找到 skill（$REPO_DIR 下的顶层目录要有 SKILL.md）"
-  if [ ${#SKILL_FILTER[@]} -eq 0 ]; then
-    printf '%s\n' "$all"
+selected_skills() {  # 这次要处理的 skill 名字，一行一个
+  local all all_sp name filter extra
+  extra=""
+  if [ "$DRY_RUN" = 1 ]; then extra=$SUB_MISSING; fi   # dry-run 不拉 submodule，先把它们当 skill 列出来
+  all=$(printf '%s\n' $(repo_skills) $extra | LC_ALL=C sort | tr '\n' ' ')
+  all=${all% }
+  if [ -z "$all" ]; then
+    if [ -z "$SUB_MISSING" ]; then die "repo 里没有找到 skill（$REPO_DIR 下的顶层目录要有 SKILL.md）"; fi
+    if [ "$ACTION" = install ]; then
+      fail2 "这些 submodule 目录里没有 SKILL.md，skill 缺失：$SUB_MISSING 。手动运行 git submodule update --init 看具体报错。"
+    fi
     return 0
   fi
-  all_sp=" $(printf '%s ' $all)"
+  if [ ${#SKILL_FILTER[@]} -eq 0 ]; then
+    printf '%s\n' $all
+    return 0
+  fi
+  all_sp=" $all "
   filter=" ${SKILL_FILTER[*]} "
   for name in ${SKILL_FILTER[*]}; do
     case "$all_sp" in
       *" $name "*) ;;
-      *) die "repo 里没有这个 skill：$name（有：${all_sp# }）" ;;
+      *)
+        case " $SUB_MISSING " in
+          *" $name "*) fail2 "skill $name 的 submodule 没能初始化，装不了。手动运行 git submodule update --init 看具体报错。" ;;
+          *) die "repo 里没有这个 skill：$name（有：${all_sp# }）" ;;
+        esac
+        ;;
     esac
   done
   for name in $all; do
@@ -212,8 +253,9 @@ install_one() {  # install_one <目录> <label> <skill>
       if [ "$DRY_RUN" = 1 ]; then plan "备份 $path 到 $dest，再创建软链接"; return 0; fi
       mkdir -p "$(dirname "$dest")" || fail2 "建备份目录失败：$(dirname "$dest")"
       mv "$path" "$dest" || fail2 "备份失败：$path"
+      printf '已备份：%s -> %s\n' "$path" "$dest"   # 先说备份在哪，下一步万一失败也找得回
       place_entry "$src" "$path"
-      printf '已备份：%s -> %s\n已创建软链接：%s -> %s\n' "$path" "$dest" "$path" "$src"
+      printf '已创建软链接：%s -> %s\n' "$path" "$src"
       ;;
   esac
 }
@@ -225,12 +267,16 @@ install_into() {  # install_into <目录> <label>
   done
 }
 
-remove_one() {  # remove_one <目录> <skill>：只删指向本 repo 的软链接
+remove_one() {  # remove_one <目录> <skill>：只删本脚本建的软链接（目标逐字等于 repo 里的目录）
   local dir=$1 skill=$2 path src
   path="$dir/$skill"
   src="$REPO_DIR/$skill"
   case $(entry_state "$path" "$src") in
     ok)
+      if [ "$(readlink "$path")" != "$src" ]; then
+        printf '不是本脚本建的软链接（它经别的链接间接指到本 repo），不动：%s\n' "$path"
+        return 0
+      fi
       if [ "$DRY_RUN" = 1 ]; then plan "删除软链接：$path"; return 0; fi
       rm "$path" || fail2 "删软链接失败：$path"
       printf '已删除软链接：%s\n' "$path"
@@ -333,6 +379,10 @@ main() {
       --path | --skill)
         [ $# -ge 2 ] || die "$arg 后面要跟一个值"
         next=$2
+        [ -n "$next" ] || die "$arg 后面要跟一个值，不能是空字符串"
+        case "$next" in
+          -*) die "$arg 后面要跟一个值，不能是另一个选项（收到的是 $next）" ;;
+        esac
         shift
         case "$arg" in
           --path) PATHS+=("$next") ;;
@@ -366,7 +416,7 @@ main() {
   fi
   resolve_targets
   prepare_submodules
-  SELECTED=$(selected_skills) || exit $?  # die 发生在子 shell 里，退出码要带出来
+  SELECTED=$(selected_skills) || exit $?  # die / fail2 发生在子 shell 里，退出码要带出来
   printf 'repo 里的 skill：%s\n' "$(printf '%s ' $SELECTED)"
 
   if [ "$ACTION" = list ]; then
@@ -393,6 +443,10 @@ main() {
     fi
     install_into "${DIRS[$i]}" "${LABELS[$i]}"
   done
+  # 没点名 skill 时，缺一个也算没装全；点名过的以点名的为准
+  if [ "$DRY_RUN" = 0 ] && [ ${#SKILL_FILTER[@]} -eq 0 ] && [ -n "$SUB_MISSING" ]; then
+    fail2 "有 skill 缺失，没有装：$SUB_MISSING 。手动运行 git submodule update --init 看具体报错。"
+  fi
 }
 
 main "$@"

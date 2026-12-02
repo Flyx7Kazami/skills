@@ -49,11 +49,13 @@ mk_agent() {  # mk_agent <相对路径>，如 .claude/skills；打印该目录
   echo "$HOME/$1"
 }
 
+CWD=""  # run 的工作目录；每个测试开始时重设为 $TMP/cwd，免得测试往真实 repo 里写东西
 run() {  # run <repo> <install.sh 的参数…> → 结果放在 OUT 和 RC
   local repo=$1
   shift
+  mkdir -p "$CWD"
   # protocol.file.allow=always：测试里的 submodule 用本地路径当远端，git 只认命令行或环境里给的这项
-  OUT=$(HOME="$HOME" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=protocol.file.allow GIT_CONFIG_VALUE_0=always \
+  OUT=$(cd "$CWD" && HOME="$HOME" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=protocol.file.allow GIT_CONFIG_VALUE_0=always \
     bash "$repo/install.sh" "$@" 2>&1)
   RC=$?
 }
@@ -103,6 +105,12 @@ mk_submodule_repo() {  # mk_submodule_repo <目录> <上游路径> <停在的提
   GIT_T -C "$1/alpha" checkout -q "$3"
   GIT_T -C "$1" add alpha
   GIT_T -C "$1" commit -q -m "pin alpha"
+}
+
+break_submodule() {  # break_submodule <repo 目录>：让 submodule alpha 既没有工作区也没有本地对象，远端指向不存在的路径
+  rm -rf "$1/alpha" "$1/.git/modules/alpha"
+  GIT_T -C "$1" config -f .gitmodules submodule.alpha.url "$TMP/no-such-repo"
+  GIT_T -C "$1" config submodule.alpha.url "$TMP/no-such-repo"
 }
 
 # ---------------------------------------------------------------- tests
@@ -333,13 +341,121 @@ t22_submodule_unavailable() {
   S=$(mk_agent .claude/skills)
   UP="$TMP/up-t22"; V1=$(mk_upstream "$UP")
   REPO="$TMP/super-t22"; mk_submodule_repo "$REPO" "$UP" "$V1"
-  rm -rf "$REPO/alpha" "$REPO/.git/modules/alpha"
-  GIT_T -C "$REPO" config -f .gitmodules submodule.alpha.url "$TMP/no-such-repo"
-  GIT_T -C "$REPO" config submodule.alpha.url "$TMP/no-such-repo"
+  break_submodule "$REPO"
   run "$REPO" claude
   [ "$RC" = 2 ] || fail "t22 退出码应为 2，实际 $RC"
   echo "$OUT" | grep -q "alpha" && echo "$OUT" | grep -q "缺失" || fail "t22 应列出缺失的 skill（alpha）"
   [ -z "$(ls -A "$S")" ] || fail "t22 缺 skill 时不该装任何东西"
+}
+
+t23_remove_keeps_indirect_link() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  S2=$(mk_agent .trae/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  run "$REPO" claude
+  ln -s "$S/alpha" "$S2/alpha"   # 不是本脚本建的：经另一个软链接间接指到 repo
+  run "$REPO" --remove trae
+  [ "$RC" = 0 ] || fail "t23 退出码应为 0，实际 $RC"
+  [ -L "$S2/alpha" ] || fail "t23 不是本脚本建的、只是间接指到 repo 的软链接，--remove 不该删"
+}
+
+t24_remove_keeps_real_dir_named_like_skill() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  run "$REPO" claude
+  rm "$S/beta"
+  mkdir -p "$S/beta"; echo mine > "$S/beta/mine.txt"
+  run "$REPO" --remove claude
+  [ "$RC" = 0 ] || fail "t24 退出码应为 0，实际 $RC"
+  [ ! -L "$S/alpha" ] && [ ! -e "$S/alpha" ] || fail "t24 本脚本建的软链接应被删"
+  [ -f "$S/beta/mine.txt" ] || fail "t24 和 skill 同名的真目录不该动"
+}
+
+t25_backup_location_reported_when_place_fails() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  mkdir -p "$S/alpha"; echo precious > "$S/alpha/precious.txt"
+  mkdir -p "$TMP/bin-t25"
+  printf '#!/bin/sh\necho "fake ln: boom" >&2\nexit 1\n' > "$TMP/bin-t25/ln"   # 让建软链接这一步失败
+  chmod +x "$TMP/bin-t25/ln"
+  OUT=$(HOME="$HOME" PATH="$TMP/bin-t25:$PATH" bash "$REPO/install.sh" claude 2>&1); RC=$?
+  [ "$RC" = 2 ] || fail "t25 退出码应为 2，实际 $RC"
+  assert_backup_has "claude/alpha" "precious.txt" "t25 原目录已在备份里"
+  echo "$OUT" | grep -q -- "$HOME/.skills-backup/" || fail "t25 建链接失败时应说明原目录挪到了哪"
+}
+
+t26_rejects_bad_option_values() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  CWD="$TMP/cwd-t26"
+  run "$REPO" --skill "" claude
+  [ "$RC" = 1 ] && [ -z "$(ls -A "$S")" ] || fail "t26 --skill 空值应报错，且什么都不装"
+  run "$REPO" --path ""
+  [ "$RC" = 1 ] && [ ! -e "$CWD/alpha" ] || fail "t26 --path 空值应报错，不该往当前目录里装"
+  run "$REPO" --path --all
+  [ "$RC" = 1 ] && [ ! -e "$CWD/--all" ] || fail "t26 --path 后面跟着另一个选项时应报错"
+  echo "$OUT" | grep -q "后面要跟一个值" || fail "t26 应说明 --path 后面要跟一个值"
+}
+
+t27_missing_submodule_only_blocks_itself() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  UP="$TMP/up-t27"; V1=$(mk_upstream "$UP")
+  REPO="$TMP/super-t27"; mk_submodule_repo "$REPO" "$UP" "$V1"
+  mkdir -p "$REPO/local"; echo "# local" > "$REPO/local/SKILL.md"
+  break_submodule "$REPO"
+  run "$REPO" --skill local claude
+  [ "$RC" = 0 ] || fail "t27 只点名 local 时不该被别的 submodule 拖累，退出码应为 0，实际 $RC"
+  assert_link "$S/local" "$REPO/local" "t27 local 照常装上"
+  run "$REPO" --list claude
+  [ "$RC" = 0 ] && echo "$OUT" | grep -q "缺失" || fail "t27 --list 遇到缺失的 submodule 应只警告"
+  run "$REPO" claude
+  [ "$RC" = 2 ] || fail "t27 不点名时装不全，退出码应为 2，实际 $RC"
+  assert_link "$S/local" "$REPO/local" "t27 缺一个 submodule 时其余 skill 照常装上"
+  echo "$OUT" | grep -q "alpha" && echo "$OUT" | grep -q "缺失" || fail "t27 应说明缺的是哪个"
+}
+
+t28_submodule_fallback_to_recorded() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  UP="$TMP/up-t28"; V1=$(mk_upstream "$UP")
+  REPO="$TMP/super-t28"; mk_submodule_repo "$REPO" "$UP" "$V1"
+  GIT_T -C "$REPO/.git/modules/alpha" remote set-url origin "$TMP/no-such-repo"   # 先改远端（工作区还在时才能进这个 git 目录）
+  GIT_T -C "$REPO" config -f .gitmodules submodule.alpha.url "$TMP/no-such-repo"
+  GIT_T -C "$REPO" config submodule.alpha.url "$TMP/no-such-repo"
+  rm -rf "$REPO/alpha"   # 工作区没了，本地对象还在
+  run "$REPO" claude
+  [ "$RC" = 0 ] || fail "t28 联网更新失败后应退回记录的版本，退出码应为 0，实际 $RC"
+  [ "$(cat "$S/alpha/alpha.txt" 2>/dev/null)" = "v1" ] || fail "t28 应用 repo 记录的版本（v1）"
+  echo "$OUT" | grep -q "联网更新 submodule 失败" || fail "t28 应提示联网更新失败"
+}
+
+t29_copy_replaces_own_link() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  run "$REPO" claude
+  run "$REPO" --copy claude
+  [ "$RC" = 0 ] || fail "t29 退出码应为 0，实际 $RC"
+  [ ! -L "$S/alpha" ] && [ -f "$S/alpha/SKILL.md" ] || fail "t29 --copy 应把本脚本建的软链接换成拷贝"
+  [ ! -e "$HOME/.skills-backup" ] || fail "t29 换掉软链接不需要备份"
+}
+
+t30_dry_run_does_not_touch_submodules() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  UP="$TMP/up-t30"; V1=$(mk_upstream "$UP")
+  REPO="$TMP/super-t30"; mk_submodule_repo "$REPO" "$UP" "$V1"
+  rm -rf "$REPO/alpha" "$REPO/.git/modules/alpha"
+  run "$REPO" --dry-run claude
+  [ "$RC" = 0 ] || fail "t30 退出码应为 0，实际 $RC"
+  [ ! -e "$REPO/alpha" ] && [ ! -e "$REPO/.git/modules/alpha" ] || fail "t30 dry-run 不该拉取 submodule"
+  [ -z "$(ls -A "$S")" ] || fail "t30 dry-run 不该建软链接"
+  echo "$OUT" | grep -q "alpha" && echo "$OUT" | grep -q "会拉取" || fail "t30 dry-run 应说明会拉取 submodule"
 }
 
 t16_remove() {
@@ -398,6 +514,14 @@ t19_non_tty_no_targets
 t20_submodule_default_latest
 t21_submodule_pinned
 t22_submodule_unavailable
+t23_remove_keeps_indirect_link
+t24_remove_keeps_real_dir_named_like_skill
+t25_backup_location_reported_when_place_fails
+t26_rejects_bad_option_values
+t27_missing_submodule_only_blocks_itself
+t28_submodule_fallback_to_recorded
+t29_copy_replaces_own_link
+t30_dry_run_does_not_touch_submodules
 "
 
 selected() {  # selected <测试名> <前缀…>
@@ -416,6 +540,7 @@ for t in $TESTS; do
   RUN=$((RUN + 1))
   echo "== $t"
   HOME=""; OUT=""; RC=0; TF=0
+  CWD="$TMP/cwd"
   "$t"
   [ "$TF" = 0 ] || FAILED_TESTS=$((FAILED_TESTS + 1))
 done
