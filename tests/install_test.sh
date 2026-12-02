@@ -18,11 +18,14 @@ HOME=""
 OUT=""
 RC=0
 N=0
+RUN=0
 PASSED=0
 FAILED=0
+FAILED_TESTS=0
+TF=0
 
 pass() { PASSED=$((PASSED + 1)); echo "  ok: $*"; }
-fail() { FAILED=$((FAILED + 1)); echo "  FAIL: $*"; }
+fail() { FAILED=$((FAILED + 1)); TF=$((TF + 1)); echo "  FAIL: $*"; }
 skip() { echo "  skip: $*"; }
 
 new_home() { N=$((N + 1)); HOME="$TMP/h$N"; mkdir -p "$HOME"; }
@@ -266,6 +269,37 @@ t19_non_tty_no_targets() {
   [ -z "$(ls -A "$S")" ] || fail "t19 不该有改动"
 }
 
+t16_remove() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  run "$REPO" claude
+  rm "$S/beta"
+  mkdir -p "$TMP/elsewhere"
+  ln -s "$TMP/elsewhere" "$S/beta"
+  mkdir -p "$S/notes"
+  run "$REPO" --remove claude
+  [ "$RC" = 0 ] || fail "t16 退出码应为 0，实际 $RC"
+  [ ! -e "$S/alpha" ] && [ ! -L "$S/alpha" ] || fail "t16 指向本 repo 的软链接应被删掉"
+  [ -L "$S/beta" ] || fail "t16 指向别处的软链接不该动"
+  [ -d "$S/notes" ] || fail "t16 真目录不该动"
+  [ ! -e "$HOME/.skills-backup" ] || fail "t16 --remove 不该产生备份"
+}
+
+t17_copy_mode() {
+  new_home
+  S=$(mk_agent .claude/skills)
+  REPO="$TMP/repo"; mk_repo "$REPO"
+  run "$REPO" --copy claude
+  [ "$RC" = 0 ] || fail "t17 第一次退出码应为 0，实际 $RC"
+  [ ! -L "$S/alpha" ] && [ -f "$S/alpha/SKILL.md" ] && [ "$(cat "$S/alpha/alpha.txt")" = "alpha" ] \
+    || fail "t17 --copy 应放下真目录和内容"
+  run "$REPO" --copy claude
+  [ "$RC" = 0 ] || fail "t17 第二次退出码应为 0，实际 $RC"
+  [ ! -L "$S/alpha" ] && [ -f "$S/alpha/SKILL.md" ] || fail "t17 再跑一次仍是真目录"
+  assert_backup_has "claude/alpha" "alpha.txt" "t17 旧的拷贝被备份"
+}
+
 # ---------------------------------------------------------------- runner
 
 TESTS="
@@ -284,6 +318,8 @@ t12_skill_filter
 t13_repo_path_with_spaces
 t14_unwritable_target
 t15_all_detected_only
+t16_remove
+t17_copy_mode
 t18_list_states
 t19_non_tty_no_targets
 "
@@ -301,9 +337,11 @@ selected() {  # selected <测试名> <前缀…>
 
 for t in $TESTS; do
   selected "$t" "$@" || continue
+  RUN=$((RUN + 1))
   echo "== $t"
-  HOME=""; OUT=""; RC=0
+  HOME=""; OUT=""; RC=0; TF=0
   "$t"
+  [ "$TF" = 0 ] || FAILED_TESTS=$((FAILED_TESTS + 1))
 done
-echo "$PASSED passed, $FAILED failed"
-[ "$FAILED" = 0 ]
+echo "$RUN tests, $FAILED_TESTS failed"
+[ "$FAILED_TESTS" = 0 ]

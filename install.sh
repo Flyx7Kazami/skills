@@ -7,7 +7,8 @@ REPO_DIR=$(cd "$(dirname "$0")" && pwd -P)
 
 DRY_RUN=0
 DO_ALL=0
-ACTION=install
+ACTION=install   # install | list | remove
+MODE=link        # link | copy
 TARGETS=""
 PATHS=()
 SKILL_FILTER=()
@@ -29,10 +30,12 @@ usage() {
   ./install.sh --skill <名字>   只处理这些 skill（可以重复）
   ./install.sh --list          只看检测到的 agent 和每个 skill 的状态
   ./install.sh --dry-run       只打印会做什么，不动文件
+  ./install.sh --copy          用拷贝代替软链接（给不认软链接的 agent 用）
+  ./install.sh --remove        只删掉指向本 repo 的软链接，别的东西不动
   ./install.sh --help          这段说明
 
 目标里已有同名目录或文件时，会先挪到 ~/.skills-backup/<时间>/<agent>/ 再替换，不删东西。
-重复运行是安全的：已经是指向本 repo 的软链接会跳过。
+重复运行是安全的：已经是指向本 repo 的软链接会跳过。--copy 每次都会把旧的拷贝备份后重新拷一份。
 
 认识的 agent（按 skills 目录是否存在来检测）：
   agents        ~/.agents/skills
@@ -142,24 +145,30 @@ backup_path() {  # backup_path <label> <名字>：打印这次运行的备份目
   printf '%s\n' "$dest"
 }
 
-place_entry() {  # place_entry <repo 里的目录> <目标路径>
-  ln -s "$1" "$2" || fail2 "建软链接失败：$2"
+place_entry() {  # place_entry <repo 里的目录> <目标路径>：按 MODE 放软链接或拷贝
+  if [ "$MODE" = copy ]; then
+    cp -R "$1" "$2" || fail2 "拷贝失败：$2"
+  else
+    ln -s "$1" "$2" || fail2 "建软链接失败：$2"
+  fi
 }
 
 install_one() {  # install_one <目录> <label> <skill>
-  local dir=$1 label=$2 skill=$3 path src old dest
+  local dir=$1 label=$2 skill=$3 path src state old dest
   path="$dir/$skill"
   src="$REPO_DIR/$skill"
-  case $(entry_state "$path" "$src") in
-    ok)
-      printf '已经是指向本 repo 的软链接，跳过：%s\n' "$path"
-      ;;
+  state=$(entry_state "$path" "$src")
+  if [ "$state" = ok ] && [ "$MODE" = link ]; then
+    printf '已经是指向本 repo 的软链接，跳过：%s\n' "$path"
+    return 0
+  fi
+  case "$state" in
     none)
       if [ "$DRY_RUN" = 1 ]; then plan "创建软链接：$path -> $src"; return 0; fi
       place_entry "$src" "$path"
       printf '已创建软链接：%s -> %s\n' "$path" "$src"
       ;;
-    foreign-link)
+    ok | foreign-link)
       old=$(readlink "$path")
       if [ "$DRY_RUN" = 1 ]; then plan "替换软链接：$path（原来指向 $old）"; return 0; fi
       rm "$path" || fail2 "删旧软链接失败：$path"
@@ -184,6 +193,28 @@ install_into() {  # install_into <目录> <label>
   done
 }
 
+remove_one() {  # remove_one <目录> <skill>：只删指向本 repo 的软链接
+  local dir=$1 skill=$2 path src
+  path="$dir/$skill"
+  src="$REPO_DIR/$skill"
+  case $(entry_state "$path" "$src") in
+    ok)
+      if [ "$DRY_RUN" = 1 ]; then plan "删除软链接：$path"; return 0; fi
+      rm "$path" || fail2 "删软链接失败：$path"
+      printf '已删除软链接：%s\n' "$path"
+      ;;
+    none) ;;
+    *) printf '不是指向本 repo 的软链接，不动：%s\n' "$path" ;;
+  esac
+}
+
+remove_into() {  # remove_into <目录>
+  local dir=$1 skill
+  for skill in $SELECTED; do
+    remove_one "$dir" "$skill"
+  done
+}
+
 list_target() {  # list_target <目录> <label>
   local dir=$1 label=$2 skill
   printf '%s\t%s\n' "$label" "$dir"
@@ -193,7 +224,7 @@ list_target() {  # list_target <目录> <label>
 }
 
 choose_targets() {  # 没给目标时：交互选择，填 TARGETS
-  local detected name i=0 answer n found
+  local detected name i=0 answer n found verb
   detected=$(detect_agents)
   [ -n "$detected" ] || die "没有检测到任何 agent。可以用 ./install.sh --path <目录> 指定 skills 目录。"
   if [ ! -t 0 ]; then
@@ -208,7 +239,9 @@ choose_targets() {  # 没给目标时：交互选择，填 TARGETS
     i=$((i + 1))
     printf '  %d) %-12s %s\n' "$i" "$name" "$(agent_dir "$name")"
   done
-  printf '装到哪些？输入编号（空格分隔），或 all，或 q 取消：'
+  verb="装到哪些"
+  if [ "$ACTION" = remove ]; then verb="从哪些 agent 删除"; fi
+  printf '%s？输入编号（空格分隔），或 all，或 q 取消：' "$verb"
   read -r answer || die "已取消"
   [ "$answer" != "q" ] || die "已取消"
   if [ "$answer" = "all" ]; then
@@ -260,6 +293,8 @@ main() {
         exit 0
         ;;
       --list) ACTION=list ;;
+      --remove) ACTION=remove ;;
+      --copy) MODE=copy ;;
       --dry-run) DRY_RUN=1 ;;
       --all) DO_ALL=1 ;;
       --path | --skill)
@@ -303,6 +338,12 @@ main() {
   if [ "$ACTION" = list ]; then
     for ((i = 0; i < ${#DIRS[@]}; i++)); do
       list_target "${DIRS[$i]}" "${LABELS[$i]}"
+    done
+    exit 0
+  fi
+  if [ "$ACTION" = remove ]; then
+    for ((i = 0; i < ${#DIRS[@]}; i++)); do
+      remove_into "${DIRS[$i]}"
     done
     exit 0
   fi
